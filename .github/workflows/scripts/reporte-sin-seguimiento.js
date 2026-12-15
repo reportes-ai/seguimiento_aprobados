@@ -7,8 +7,28 @@ async function sbGet(table, params = '') {
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${table}?${params}`, {
     headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` }
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`${res.status} ${res.statusText} — ${table}?${params} — ${txt}`);
+  }
   return res.json();
+}
+
+// Trae gestiones por lotes de IDs para no exceder el largo máximo de la URL
+async function sbGetGestionesPorIds(table, ids) {
+  const resultado = [];
+  const LOTE = 200;
+  for (let i = 0; i < ids.length; i += LOTE) {
+    const batch = ids.slice(i, i + LOTE);
+    const inList = `(${batch.join(',')})`;
+    try {
+      const parte = await sbGet(table, `credito_id=in.${inList}&order=created_at.asc`);
+      resultado.push(...parte);
+    } catch (e) {
+      console.warn(`Aviso: no se pudo leer ${table} para un lote:`, e.message);
+    }
+  }
+  return resultado;
 }
 
 function parseFecha(fi) {
@@ -23,7 +43,7 @@ function parseFecha(fi) {
 
 function diasDesde(fecha) {
   if (!fecha) return '-';
-  const hoy = new Date(); hoy.setHours(0,0,0,0);
+  const hoy = new Date(); hoy.setHours(0, 0, 0, 0);
   const diff = hoy - fecha;
   return Math.floor(diff / (1000 * 60 * 60 * 24));
 }
@@ -36,22 +56,31 @@ function fmtFecha(d) {
 async function main() {
   console.log('Obteniendo créditos...');
   const creditos = await sbGet('creditos', 'order=id.desc&limit=5000');
+  console.log(`Créditos obtenidos: ${creditos.length}`);
 
   const ids = creditos.map(c => c.id);
-  const inList = `(${ids.join(',')})`;
-  const gestiones = await sbGet('gestiones', `credito_id=in.${inList}&order=created_at.asc`);
+  const gestiones = await sbGetGestionesPorIds('gestiones', ids);
+  console.log(`Gestiones obtenidas: ${gestiones.length}`);
 
+  // Mapear gestiones por crédito
   const gesMap = {};
   gestiones.forEach(g => {
     if (!gesMap[g.credito_id]) gesMap[g.credito_id] = [];
     gesMap[g.credito_id].push(g);
   });
 
-  const hoy = new Date(); hoy.setHours(0,0,0,0);
+  const hoy = new Date(); hoy.setHours(0, 0, 0, 0);
 
+  // Filtrar: APROBADOS sin ninguna gestión real del ejecutivo.
+  // La carga inicial de Excel deja una gestión automática "Carga inicial"
+  // (nuevo_estado APROBADO, sin fecha_seguimiento). Esa NO cuenta como seguimiento:
+  // un crédito está "sin seguimiento" si todas sus gestiones son esa carga inicial.
   const sinSeguimiento = creditos.filter(c => {
     const gs = gesMap[c.id] || [];
-    return gs.length === 0;
+    if (gs.length === 0) return true;
+    // ¿Alguna gestión es un seguimiento real? (tiene fecha_seguimiento o seguimiento)
+    const tieneSeguimientoReal = gs.some(g => g.fecha_seguimiento || g.seguimiento);
+    return !tieneSeguimientoReal;
   }).map(c => {
     const fechaIngreso = parseFecha(c.fecha_ingreso);
     const dias = diasDesde(fechaIngreso);
@@ -63,6 +92,7 @@ async function main() {
     return;
   }
 
+  // Agrupar por ejecutivo
   const porEjecutivo = {};
   sinSeguimiento.forEach(c => {
     const ej = c.ejecutivo || 'SIN EJECUTIVO';
@@ -120,6 +150,7 @@ async function main() {
       </div>`;
   });
 
+  // Resumen por ejecutivo
   let resumenFilas = '';
   let totalGeneral = 0, totalCasos = 0;
   Object.keys(porEjecutivo).sort().forEach(ej => {
@@ -189,7 +220,7 @@ async function main() {
   await transporter.sendMail({
     from: `"AutoFácil Reportes" <${process.env.GMAIL_USER}>`,
     to: process.env.EMAIL_TO,
-    subject: `🔴 ${sinSeguimiento.length} créditos sin seguimiento — ${hoy.toLocaleDateString('es-CL')}`,
+    subject: `⚪ ${sinSeguimiento.length} créditos sin seguimiento — ${hoy.toLocaleDateString('es-CL')}`,
     html,
   });
 
