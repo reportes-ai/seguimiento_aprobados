@@ -7,8 +7,28 @@ async function sbGet(table, params = '') {
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${table}?${params}`, {
     headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` }
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`${res.status} ${res.statusText} — ${table}?${params} — ${txt}`);
+  }
   return res.json();
+}
+
+// Trae gestiones por lotes de IDs para no exceder el largo máximo de la URL
+async function sbGetGestionesPorIds(table, ids) {
+  const resultado = [];
+  const LOTE = 200;
+  for (let i = 0; i < ids.length; i += LOTE) {
+    const batch = ids.slice(i, i + LOTE);
+    const inList = `(${batch.join(',')})`;
+    try {
+      const parte = await sbGet(table, `credito_id=in.${inList}&order=created_at.asc`);
+      resultado.push(...parte);
+    } catch (e) {
+      console.warn(`Aviso: no se pudo leer ${table} para un lote:`, e.message);
+    }
+  }
+  return resultado;
 }
 
 function parseFecha(fi) {
@@ -24,10 +44,11 @@ function parseFecha(fi) {
 async function main() {
   console.log('Obteniendo créditos...');
   const creditos = await sbGet('creditos', 'order=id.desc&limit=5000');
-  
+  console.log(`Créditos obtenidos: ${creditos.length}`);
+
   const ids = creditos.map(c => c.id);
-  const inList = `(${ids.join(',')})`;
-  const gestiones = await sbGet('gestiones', `credito_id=in.${inList}&order=created_at.asc`);
+  const gestiones = await sbGetGestionesPorIds('gestiones', ids);
+  console.log(`Gestiones obtenidas: ${gestiones.length}`);
 
   // Mapear gestiones por crédito
   const gesMap = {};
